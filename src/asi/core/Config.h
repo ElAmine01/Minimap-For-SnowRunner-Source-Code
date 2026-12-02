@@ -64,7 +64,9 @@ struct Config
     int   blip_icon_player     = 0;
     int   blip_icon_waypoint   = 4;
 
-    bool  blip_show_waypoints  = true;
+    bool  blip_show_waypoints  = true; // Manual pins placed at the truck.
+    bool  show_game_route      = true;
+    int   game_route_slot      = -1;   // -1 for automatic, otherwise a zero-based fallback slot.
 
     // Capture filter: reject D3D11 texture candidates larger than this (pixels).
     // Default 5000 admits 4036 satellite textures but blocks absurdly large
