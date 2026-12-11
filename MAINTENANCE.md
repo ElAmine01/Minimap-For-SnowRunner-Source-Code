@@ -149,8 +149,7 @@ image size 48242688, session global `+0x2A543C0`, TRUCK_CONTROL global `+0x2A8ED
 `SnowMap/blips.png` is a uniform grid of square cells, 640x640 with 64px cells on the
 stock sheet: `0` player arrow, `1` fuel, `2` truck, `3` trailer, `4` waypoint pin,
 `5` cargo. Cell size, column count and the per-kind cell index all live in
-`options.json`, so a replacement sheet needs no rebuild. Only the player marker and
-mod-local waypoints are drawn today.
+`options.json`, so a replacement sheet needs no rebuild. The minimap draws the player marker, manual pins, the game route, and configurable map icons.
 
 Two traps that cost real time here, both now fixed:
 
@@ -183,42 +182,15 @@ Note the anchor detail that is worth keeping: **Denuvo fills vtables at runtime 
 heap**, so the chassis body's vtable pointer is *not* inside the module's `.rdata`.
 Rejecting a vtable because it falls outside the module will silently break discovery.
 
-### In-game waypoints: unfinished, discovery done
+### In-game waypoints
 
-The game's own map waypoints are **not** read yet. What is already established:
+On Steam build 26218478, `game/LiveRoute.cpp` reads the game's ordered map route.
+The first entry is the route origin. Targets start at index one, and their horizontal
+coordinates use the same 1:150 scale as the saved route. A valid list with zero
+targets clears the display. An inconsistent read is retried on the next poll.
 
-Save format, in `CompleteSave.cfg` (plain JSON, Steam cloud path
-`userdata/<id>/1465360/remote/`), keyed by level id:
-
-```json
-"waypoints": {
-  "level_us_09_01": [
-    {"point":{"x":4.5939602851867676,"y":0.21297536790370941,"z":-2.3439652919769287},
-     "modelHeightBounds":null,"type":0}
-  ]
-}
-```
-
-* **Coordinates are world units divided by exactly 150.** This is the single fact that
-  makes or breaks the search: a waypoint on a truck at world `(687.7, -352.1)` stores as
-  `(4.585, -2.347)`. Scanning for world-range floats will never find it.
-* `y` is terrain height at the marker, not truck height, so it implies a different scale
-  (~154) and must not be used as a consistency check. Only `x` and `z` are usable.
-* In memory the live vec3 sits at `object + 0x18`. Nearby are a `+/-19.30` pair
-  (`modelHeightBounds`) and a render-instance buffer repeating the vec3 at `0x10` stride.
-  Several stale copies of the value also exist; only one address updates when the player
-  moves the marker.
-
-What blocks it: no stable anchor was found. The containing object has no resolvable RTTI
-name, no module global points into its heap block (176 referencing qwords, all
-heap-to-heap), and a 4-level BFS from the session global did not reach it. Finishing this
-needs a proper multi-level reverse pointer scan plus validation across sessions and
-levels — a real pointer-scan job, not a quick lookup.
-
-Reproducing the find, with the game running and a waypoint placed on the truck:
-
-1. Read the truck world position through the existing chain
-   (`[SnowRunner.exe + truck_control_rva]` → `+0x08` → `+0x60` → `+0x68`, position at `+0xC0`).
-2. Scan `float` between `worldX/152` and `worldX/148`.
-3. Keep hits whose `+8` float lies in the matching `worldZ` band. That reduced ~75000
-   candidates to a handful, of which one tracks the marker.
+For another build, verify the live format before extending the build check.
+`game/NativeRouteSave.cpp` supplies the fallback from the active Steam slot.
+For a regression check, add, move and remove targets on the world map while
+observing **F7 > Waypoints**. The source should read **Live game route** and the
+updates should appear before the next autosave.

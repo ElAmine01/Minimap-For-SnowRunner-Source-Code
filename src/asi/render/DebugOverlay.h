@@ -31,9 +31,12 @@ struct DebugInfo
 
     bool  player_valid   = false;
     float player_world[3] = {0.f, 0.f, 0.f};
+    bool  heading_valid = false;
     float player_heading  = 0.f;
     float uv_center[2]    = {0.f, 0.f};
 
+    std::size_t route_points = 0;
+    std::size_t location_count = 0;
     int drawn_blips = 0;
 };
 

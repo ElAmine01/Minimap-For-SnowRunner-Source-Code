@@ -1,28 +1,31 @@
 #pragma once
-/// Player-dropped map markers, in world coordinates.
-///
-/// These are the mod's own, not the game's. Reading the game's waypoint list is
-/// documented as unfinished in MAINTENANCE.md.
 
 #include <cstddef>
+#include <cstdint>
+#include <memory>
+#include <string>
 #include <vector>
 
 namespace snowmap::game {
 
-struct Waypoint
-{
+struct Waypoint {
     float world[3] = {0.f, 0.f, 0.f};
 };
 
-class Waypoints
-{
+class Waypoints {
 public:
+    /// Mod-local pins. Clear() affects these pins only.
     static void Add(float x, float y, float z);
     static void Clear();
-    static void OnLevelChanged();
-
     static std::vector<Waypoint> All();
-    static size_t                Count();
+    static size_t Count();
+    static void OnLevelChanged(const std::string& level);
+    /// Called even when the map cannot be drawn. All file access runs off the render thread.
+    static void RefreshNative(int slot = -1, bool force = false);
+    static void ObserveTruck(std::uintptr_t truckIdentity, float x, float z);
+    static const char* NativeSource();
+    /// Ordered remaining targets. The shared snapshot stays valid across updates.
+    static std::shared_ptr<const std::vector<Waypoint>> Native();
 };
 
 } // namespace snowmap::game

@@ -29,7 +29,8 @@ ID3D11RenderTargetView* g_mainRTV = nullptr;
 // we eat the message so it doesn't reach the game — otherwise we pass it on.
 LRESULT CALLBACK WndProcHook(HWND h, UINT msg, WPARAM w, LPARAM l)
 {
-    if (ImGui_ImplWin32_WndProcHandler(h, msg, w, l)) {
+    const LRESULT handled = ImGui_ImplWin32_WndProcHandler(h, msg, w, l);
+    if (ImGui::GetCurrentContext()) {
         ImGuiIO& io = ImGui::GetIO();
         const bool mouseOwned = io.WantCaptureMouse &&
             (msg == WM_MOUSEMOVE || msg == WM_LBUTTONDOWN || msg == WM_LBUTTONUP ||
@@ -40,6 +41,7 @@ LRESULT CALLBACK WndProcHook(HWND h, UINT msg, WPARAM w, LPARAM l)
              msg == WM_SYSKEYDOWN || msg == WM_SYSKEYUP);
         if (mouseOwned || kbOwned) return TRUE;
     }
+    if (handled) return handled;
     return CallWindowProcW(g_origWndProc, h, msg, w, l);
 }
 
