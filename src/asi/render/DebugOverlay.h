@@ -29,6 +29,7 @@ struct DebugInfo
     int  blips_w      = 0;
     int  blips_h      = 0;
 
+    bool  driving_level = false;
     bool  player_valid   = false;
     float player_world[3] = {0.f, 0.f, 0.f};
     float player_heading  = 0.f;

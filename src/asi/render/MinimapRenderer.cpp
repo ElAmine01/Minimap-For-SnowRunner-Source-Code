@@ -57,7 +57,6 @@ static std::string        g_pendingLevelId;
 
 // +90 deg to align engine heading with map UV north.
 constexpr float kOffset90 = 1.57079632679f;
-constexpr float kPi       = 3.14159265f;
 
 using game::scan::SafeRead;
 
@@ -173,24 +172,28 @@ static bool ReadLevelId(uintptr_t session, char* out, size_t cap) {
     return out[length] == '\0' && strncmp(out, "level_", 6) == 0;
 }
 
-static void PollLevelIdFromRam() {
-    // Throttle RAM reads to avoid hammering the process each frame.
-    static int s_tick = 0;
-    if ((s_tick++ % 60) != 0) return;
+static bool PollLevelIdFromRam() {
+    using Clock = std::chrono::steady_clock;
+    static Clock::time_point nextPoll{};
+    static bool drivingLevel = false;
+    const auto now = Clock::now();
+    if (now < nextPoll) return drivingLevel;
+    nextPoll = now + std::chrono::milliseconds(500);
+    drivingLevel = false;
 
     const uintptr_t global = game::OffsetScanner::SessionGlobal();
-    if (!global) return;
+    if (!global) return false;
 
     uintptr_t session = 0;
     if (!SafeRead(global, &session, sizeof(session)) || !session) {
         game::OffsetScanner::ReportSessionResult(false);
-        return;
+        return false;
     }
 
     char levelId[64] = {};
     if (!ReadLevelId(session, levelId, sizeof(levelId))) {
         game::OffsetScanner::ReportSessionResult(false);
-        return;
+        return false;
     }
     game::OffsetScanner::ReportSessionResult(true);
 
@@ -198,42 +201,57 @@ static void PollLevelIdFromRam() {
         memcpy(s_ramLevelId, levelId, sizeof(s_ramLevelId));
         MinimapRenderer::OnLevelDetected(std::string(levelId));
     }
+    drivingLevel = strstr(levelId, "main_menu") == nullptr;
+    return drivingLevel;
 }
 
-static void PollVehicleFromRam() {
+static bool PollVehicleFromRam() {
     const uintptr_t global = game::OffsetScanner::TruckControlGlobal();
-    if (!global) return;
-
-    // A null chain is expected in menus and in the garage, so only a loaded
-    // level counts as evidence that the offset itself went bad.
-    const bool levelActive = s_ramLevelId[0] != '\0' && !strstr(s_ramLevelId, "main_menu");
-    const auto fail = [levelActive] { game::OffsetScanner::ReportTruckResult(false, levelActive); };
+    if (!global) return false;
 
     // Chain: TruckControl -> [+0x08] -> tsn -> [+0x60] -> mid -> [+0x68] -> chassis_body
     uintptr_t truck_control = 0;
-    if (!SafeRead(global, &truck_control, sizeof(truck_control)) || !truck_control) { fail(); return; }
+    if (!SafeRead(global, &truck_control, sizeof(truck_control)) || !truck_control) return false;
 
     uintptr_t tsn = 0;
-    if (!SafeRead(truck_control + game::layout::kTruckSimNode, &tsn, sizeof(tsn)) || !tsn) { fail(); return; }
+    if (!SafeRead(truck_control + game::layout::kTruckSimNode, &tsn, sizeof(tsn)) || !tsn) return false;
 
     uintptr_t mid = 0;
-    if (!SafeRead(tsn + game::layout::kSimNodeChild, &mid, sizeof(mid)) || !mid) { fail(); return; }
+    if (!SafeRead(tsn + game::layout::kSimNodeChild, &mid, sizeof(mid)) || !mid) return false;
 
     uintptr_t chassis = 0;
-    if (!SafeRead(mid + game::layout::kChildChassisBody, &chassis, sizeof(chassis)) || !chassis) { fail(); return; }
+    if (!SafeRead(mid + game::layout::kChildChassisBody, &chassis, sizeof(chassis)) || !chassis) return false;
 
-    float fwd[3];
-    if (!SafeRead(chassis + game::layout::kBodyRightVector, fwd, sizeof(fwd))) { fail(); return; }
+    // State C is a single transform. Read its basis and position together.
+    constexpr auto stateOffset = game::layout::kBodyWorldPosition - offsetof(game::ChassisTransform, position);
+    static_assert(stateOffset + offsetof(game::ChassisTransform, left) == game::layout::kBodyRightVector);
+    game::ChassisTransform pose;
+    if (!SafeRead(chassis + stateOffset, &pose, sizeof(pose)) || !game::PlayerState::UpdateFromChassis(pose))
+        return false;
+    game::Waypoints::ObserveTruck(chassis, pose.position[0], pose.position[2]);
+    return true;
+}
 
-    float pos[3];
-    if (!SafeRead(chassis + game::layout::kBodyWorldPosition, pos, sizeof(pos))) { fail(); return; }
-    if (!std::isfinite(pos[0]) || !std::isfinite(pos[2])) { fail(); return; }
-
-    game::OffsetScanner::ReportTruckResult(true, levelActive);
-
-    // +0xB0 is the Right vector (local X), not Forward — add π/2 to recover truck heading.
-    const float heading = std::atan2f(fwd[2], fwd[0]) + kOffset90;
-    game::PlayerState::UpdateCamera(pos[0], pos[1], pos[2], heading);
+// Sample the truck independently of monitor refresh rate. Reuse the last
+// sample between polls; a failed sample immediately withdraws the marker.
+static void UpdateTracking(bool drivingLevel) {
+    using Clock = std::chrono::steady_clock;
+    static Clock::time_point nextSample{};
+    static bool wasValid = false;
+    const auto now = Clock::now();
+    if (drivingLevel && now < nextSample) return;
+    if (!drivingLevel && !wasValid && nextSample == Clock::time_point{}) return;
+    nextSample = drivingLevel ? now + std::chrono::milliseconds(33) : Clock::time_point{};
+    const bool valid = drivingLevel && PollVehicleFromRam();
+    game::OffsetScanner::ReportTruckResult(valid, drivingLevel);
+    if (!valid) {
+        game::PlayerState::Clear();
+        game::Waypoints::ObserveTruck(0, 0.f, 0.f);
+    }
+    if (valid != wasValid) {
+        SM_INFO("Live truck position %s.", valid ? "available" : "unavailable");
+        wasValid = valid;
+    }
 }
 
 ImVec2 AnchorToScreenPos(int pad_x, int pad_y, int size) {
@@ -420,27 +438,61 @@ int DrawWaypointBlips(ImDrawList* dl, const Projection& proj, const game::Player
                       const ImVec2& wMin, const ImVec2& wMax)
 {
     const Config& cfg = GetConfig();
-    if (!cfg.show_blips || !cfg.blip_show_waypoints || !proj.world_ok) return 0;
+    if (!cfg.show_blips || !proj.world_ok) return 0;
 
-    const float size   = static_cast<float>(std::max(4, cfg.blip_size_px));
-    const float margin = size;
-    int         drawn  = 0;
+    const float size = static_cast<float>(std::clamp(cfg.blip_size_px, 4, 96));
+    const auto project = [&](const game::Waypoint& point) {
+        return proj.Project(point.world[0] - snap.eye_world[0], point.world[2] - snap.eye_world[2]);
+    };
+    const auto visible = [&](const game::Waypoint& point, ImVec2 at) {
+        const float dx = point.world[0] - snap.eye_world[0], dz = point.world[2] - snap.eye_world[2];
+        return (cfg.blip_max_distance <= 0.f ||
+                dx * dx + dz * dz <= cfg.blip_max_distance * cfg.blip_max_distance) &&
+               at.x >= wMin.x - size && at.x <= wMax.x + size &&
+               at.y >= wMin.y - size && at.y <= wMax.y + size;
+    };
 
-    for (const game::Waypoint& point : game::Waypoints::All()) {
-        const float dx = point.world[0] - snap.eye_world[0];
-        const float dz = point.world[2] - snap.eye_world[2];
-
-        if (cfg.blip_max_distance > 0.f) {
-            if (dx * dx + dz * dz > cfg.blip_max_distance * cfg.blip_max_distance) continue;
+    int drawn = 0;
+    if (cfg.show_game_route) {
+        const auto route = game::Waypoints::Native();
+        constexpr ImU32 routeColor = IM_COL32(57, 204, 237, 255);
+        ImVec2 previous = proj.center;
+        // Draw the entire polyline first so its segments stay below the target markers.
+        for (const auto& target : *route) {
+            const ImVec2 at = project(target);
+            dl->AddLine(previous, at, routeColor, 2.f);
+            previous = at;
         }
+        for (std::size_t i = 0; i < route->size(); ++i) {
+            const auto& target = (*route)[i];
+            const ImVec2 at = project(target);
+            if (!visible(target, at)) continue;
+            const auto label = std::to_string(i + 1);
+            const auto extent = ImGui::CalcTextSize(label.c_str());
+            const float radius = std::max(size * .35f, .5f * std::max(extent.x, extent.y) + 2.f);
+            dl->AddCircleFilled(at, radius, IM_COL32(16, 110, 142, 255));
+            dl->AddText(ImVec2(at.x - .5f * extent.x, at.y - .5f * extent.y),
+                        IM_COL32_WHITE, label.c_str());
+            if (i == 0) {
+                const auto meters = std::lround(std::hypot(target.world[0] - snap.eye_world[0],
+                                                           target.world[2] - snap.eye_world[2]));
+                const auto distance = std::to_string(meters) + " m";
+                const auto textSize = ImGui::CalcTextSize(distance.c_str());
+                const ImVec2 pos(at.x - textSize.x * .5f, at.y - radius - textSize.y);
+                dl->AddText(ImVec2(pos.x + 1.f, pos.y + 1.f), IM_COL32(0, 0, 0, 230), distance.c_str());
+                dl->AddText(pos, routeColor, distance.c_str());
+            }
+            ++drawn;
+        }
+    }
 
-        const ImVec2 at = proj.Project(dx, dz);
-        if (at.x < wMin.x - margin || at.x > wMax.x + margin ||
-            at.y < wMin.y - margin || at.y > wMax.y + margin) continue;
-
-        // The pin is drawn upright: a marker has no heading to point along.
-        DrawBlipIcon(dl, at, size, 0.f, BlipKind::Waypoint);
-        ++drawn;
+    if (cfg.blip_show_waypoints) {
+        for (const auto& pin : game::Waypoints::All()) {
+            const ImVec2 at = project(pin);
+            if (!visible(pin, at)) continue;
+            DrawBlipIcon(dl, at, size, 0.f, BlipKind::Waypoint);
+            ++drawn;
+        }
     }
     return drawn;
 }
@@ -504,10 +556,11 @@ DebugInfo BuildDebugInfo() {
 } // namespace
 
 void MinimapRenderer::Draw() {
+    const bool drivingLevel = PollLevelIdFromRam();
+    UpdateTracking(drivingLevel);
+    if (drivingLevel && GetConfig().show_game_route)
+        game::Waypoints::RefreshNative(GetConfig().game_route_slot);
     PollInput();
-
-    PollLevelIdFromRam();
-    PollVehicleFromRam();
 
     TryLoadBlips();
 
@@ -526,6 +579,7 @@ void MinimapRenderer::Draw() {
     }
 
     DebugInfo debug = BuildDebugInfo();
+    debug.driving_level = drivingLevel;
 
     const Config& cfg = GetConfig();
     auto snap = game::PlayerState::Current();
@@ -570,7 +624,7 @@ void MinimapRenderer::Draw() {
         Projection proj;
         proj.center      = ImVec2(wMin.x + contentSz.x * 0.5f, wMin.y + contentSz.y * 0.5f);
         proj.half_extent = ImVec2(contentSz.x * 0.5f, contentSz.y * 0.5f);
-        proj.rotate      = cfg.rotate_with_player;
+        proj.rotate      = cfg.rotate_with_player && snap.heading_valid;
 
         if (g_satelliteTexture.Valid() && g_satelliteTexture.width > 0) {
             const float world_w = g_satelliteTexture.width  * 0.5f;
@@ -596,7 +650,7 @@ void MinimapRenderer::Draw() {
         proj.half_v = half_v;
 
         // Convert engine heading to UI rotation and align north.
-        const float rot = -snap.heading_rad + kOffset90 + kPi;
+        const float rot = kOffset90 - snap.heading_rad;
         proj.cos_rot = cosf(rot);
         proj.sin_rot = sinf(rot);
 
@@ -615,7 +669,7 @@ void MinimapRenderer::Draw() {
         const int    alpha = static_cast<int>(std::clamp(cfg.opacity, 0.f, 1.f) * 255.f + 0.5f);
         const ImU32  tint  = IM_COL32(255, 255, 255, alpha);
 
-        if (cfg.rotate_with_player) {
+        if (proj.rotate) {
             const ImVec2 p0 = wMin, p1 = ImVec2(wMax.x, wMin.y), p2 = wMax, p3 = ImVec2(wMin.x, wMax.y);
 
             const float ca = proj.cos_rot;
@@ -637,7 +691,10 @@ void MinimapRenderer::Draw() {
         debug.uv_center[1] = uvCenter.y;
         debug.drawn_blips  = DrawWaypointBlips(dl, proj, snap, wMin, wMax);
 
-        if (cfg.show_player_arrow) DrawPlayerMarker(dl, proj.center, snap.heading_rad);
+        if (cfg.show_player_arrow) {
+            if (snap.heading_valid) DrawPlayerMarker(dl, proj.center, snap.heading_rad);
+            else dl->AddCircleFilled(proj.center, 4.f, IM_COL32(235, 64, 52, 255));
+        }
 
         ImGui::PopClipRect();
     }
@@ -680,8 +737,8 @@ void MinimapRenderer::OnLevelDetected(const std::string& levelId) {
     g_cacheChecked = false;
     g_levelIdReady.store(true, std::memory_order_release);
     MapDownloader::Reset();
-    game::PlayerState::ResetOffsets();
-    game::Waypoints::OnLevelChanged();
+    game::PlayerState::Clear();
+    game::Waypoints::OnLevelChanged(levelId);
 }
 
 ID3D11ShaderResourceView* MinimapRenderer::GetActiveMapSRV() { return g_satelliteTexture.srv; }

@@ -89,6 +89,10 @@ bool Config::LoadFromFile(const char* path)
     blip_icon_waypoint  = GetField(j, "blip_icon_waypoint",   blip_icon_waypoint);
     blip_show_waypoints = GetField(j, "blip_show_waypoints",  blip_show_waypoints);
 
+    show_game_route     = GetField(j, "show_game_route", show_game_route);
+    game_route_slot     = GetField(j, "game_route_slot", game_route_slot);
+    if (game_route_slot < -1 || game_route_slot > 3) game_route_slot = -1;
+
     max_capture_size_px = GetField(j, "max_capture_size_px", max_capture_size_px);
     draw_debug_window   = GetField(j, "draw_debug_window",   draw_debug_window);
 
@@ -145,6 +149,9 @@ bool Config::SaveToFile(const char* path) const
     j["blip_icon_player"]    = blip_icon_player;
     j["blip_icon_waypoint"]  = blip_icon_waypoint;
     j["blip_show_waypoints"] = blip_show_waypoints;
+
+    j["show_game_route"]     = show_game_route;
+    j["game_route_slot"]     = game_route_slot;
 
     j["max_capture_size_px"] = max_capture_size_px;
     j["draw_debug_window"]   = draw_debug_window;

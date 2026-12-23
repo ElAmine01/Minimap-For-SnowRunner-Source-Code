@@ -10,13 +10,13 @@ An ASI proxy DLL mod (`dinput8.dll`) providing a real-time minimap overlay for S
 
 ## Technical Implementation (Context for AI/Devs)
 
-SnowRunner executable is protected by **Denuvo** (encrypted `.text` section, runtime vtable filling). Static offsets for code or instances are invalid. This mod relies entirely on robust runtime methods:
+SnowRunner executable is protected by **Denuvo** (encrypted `.text` section, runtime vtable filling). The session and truck globals are discovered at runtime. The live route reader is enabled for verified game executables.
 
-- **Patch-Proof Offset Discovery:** No memory address is hardcoded. On startup a background scanner walks the game's `.data` section and identifies both globals by what they point at — the `GameSession` by its inline `level_*` string and length field, the `TruckControl` by its RTTI class name `combine::TRUCK_CONTROL` resolved through the vtable's complete object locator. Results are cached in `SnowMap/offsets.cache`, keyed on the executable, and rescanned automatically if a pointer goes stale. A game patch no longer requires a rebuild.
+- **Session and truck discovery.** On startup a background scanner walks the game's `.data` section and identifies both globals by what they point at — the `GameSession` by its inline `level_*` string and length field, the `TruckControl` by its RTTI class name `combine::TRUCK_CONTROL` resolved through the vtable's complete object locator. Results are cached in `SnowMap/offsets.cache`, keyed on the executable, and rescanned automatically if a pointer goes stale.
 - **Direct RAM Level Detection:** Bypasses I/O hooking entirely. Reads the active level string (e.g., `level_ru_02_02`) directly from the discovered static `GameSession` manager pointer in RAM (currently `SnowRunner.exe + 0x2A543C0`).
 - **Map Textures (Cloud Cache):** Asynchronously downloads pre-assembled 4K map PNGs from an external CDN to a local `SnowMap/cache/` directory to bypass proprietary swizzled UI textures (`gfx.pak`).
-- **Zero-Hook Vehicle Tracking:** The D3D11 Constant Buffer hook has been eradicated. The mod uses a lightweight background thread to read the active truck's **chassis physics body** directly from RAM via a 4-level static pointer chain: `[SnowRunner.exe + 0x2A8EDD8, discovered at runtime]` → `TruckControl` → `[+0x08]` → `TruckSimNode` → `[+0x60]` → intermediate → `[+0x68]` → `ChassisBody`. Position (world-space X/Y/Z) is read at `+0xC0`. The **Right vector** (local X axis, perpendicular to forward) is read at `+0xB0`; heading is recovered via `atan2f(vec[2], vec[0]) + π/2`. World axes: north = +Z, east = +X.
-- **Map Blips:** `SnowMap/blips.png` is a uniform grid of square cells (stock sheet: 640x640, 64px cells - 0 arrow, 1 fuel, 2 truck, 3 trailer, 4 waypoint, 5 cargo). Cell size, column count and the per-kind cell index are all in `options.json`, so a replacement sheet needs no rebuild. Currently drives the player marker and mod-local waypoints; see MAINTENANCE.md for why vehicle/trailer/cargo blips were abandoned and what is still needed for the game's own waypoints.
+- **Zero-Hook Vehicle Tracking:** The D3D11 Constant Buffer hook has been eradicated. The mod uses a lightweight background thread to read the active truck's **chassis physics body** directly from RAM via a 4-level static pointer chain: `[SnowRunner.exe + 0x2A8EDD8, discovered at runtime]` → `TruckControl` → `[+0x08]` → `TruckSimNode` → `[+0x60]` → intermediate → `[+0x68]` → `ChassisBody`. Position (world-space X/Y/Z) is read at `+0xC0`. The horizontal projection of the chassis forward axis supplies the bearing for a heading-up map. World axes: north = +Z, east = +X.
+- **Map Blips:** `SnowMap/blips.png` is a uniform grid of square cells (stock sheet: 640x640, 64px cells - 0 arrow, 1 fuel, 2 truck, 3 trailer, 4 waypoint, 5 cargo). Cell size, column count and the per-kind cell index are all in `options.json`, so a replacement sheet needs no rebuild. The minimap shows the player, manual pins and the ordered targets from the world map.
 - **Static UV Math:** Exploits the engine's exact 1:2 meter-to-pixel ratio. The center of the 4K map is always `X=0, Z=0`, making GPU Xform matrix extraction completely obsolete.
 - **XInput Controller Support:** Fully supports Xbox and PlayStation controllers (via Steam Input / DS4Windows) natively for seamless minimap navigation and zooming.
 - **Overlay:** Uses MinHook on `IDXGISwapChain::Present` to draw a stylized, rotate-aware ImGui minimap completely independently of the game's internal render passes.
@@ -52,6 +52,12 @@ game.exe
 | `+` / `-` | Zoom in / out |
 
 All bindings are virtual-key codes in `options.json`; `F5`, `F6` and the zoom keys also accept XInput buttons.
+
+## World-map route
+
+On Steam build `26218478`, edits on SnowRunner's world map appear on the minimap automatically. SnowMap reads the route up to ten times per second while enabled. The line starts at the truck and connects the remaining targets in order. Removing the last target clears the line.
+
+Open **F7 → Waypoints** to see the active route source. If a live route cannot be obtained on entering a level, SnowMap can read the current Steam save slot. In that case, edits appear after the game saves them. F8 still drops a separate manual pin.
 
 ## Build Instructions
 

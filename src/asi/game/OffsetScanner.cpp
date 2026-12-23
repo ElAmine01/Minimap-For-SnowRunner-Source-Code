@@ -2,6 +2,7 @@
 #define NOMINMAX
 #endif
 #include "OffsetScanner.h"
+#include "LiveRoute.h"
 
 #include "../core/Logger.h"
 
@@ -378,6 +379,7 @@ void WorkerMain()
         return;
     }
     g_moduleBase.store(mod.base, std::memory_order_release);
+    InitializeLiveRoute();
 
     SM_INFO("OffsetScanner: worker up. base=0x%llX image=%llu .rdata=[0x%llX,0x%llX) .data=[0x%llX,0x%llX).",
             static_cast<unsigned long long>(mod.base),

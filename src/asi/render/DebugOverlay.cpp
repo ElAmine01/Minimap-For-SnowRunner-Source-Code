@@ -87,35 +87,47 @@ void DrawWaypoints(const DebugInfo& info)
 {
     Config& cfg = GetConfig();
 
-    ImGui::Checkbox("Show waypoints", &cfg.blip_show_waypoints);
-    ImGui::Text("Dropped: %zu", game::Waypoints::Count());
+    ImGui::Checkbox("Show game route", &cfg.show_game_route);
+    ImGui::Checkbox("Show manual pins", &cfg.blip_show_waypoints);
+    int slot = cfg.game_route_slot + 1;
+    if (ImGui::Combo("Fallback save slot", &slot, "Automatic\0Slot 1\0Slot 2\0Slot 3\0Slot 4\0"))
+        cfg.game_route_slot = slot - 1;
+
+    ImGui::BeginDisabled(!info.driving_level || !cfg.show_game_route);
+    if (ImGui::Button("Refresh game route")) game::Waypoints::RefreshNative(cfg.game_route_slot, true);
+    ImGui::EndDisabled();
+    const auto route = game::Waypoints::Native();
+    ImGui::Text("%s: %zu points", game::Waypoints::NativeSource(), route->size());
+    ImGui::Text("Manual pins: %zu", game::Waypoints::Count());
     ImGui::SameLine();
-    if (ImGui::Button("Clear all")) game::Waypoints::Clear();
-    ImGui::TextWrapped("Press the waypoint key (VK 0x%02X) to drop one at the truck. "
-                       "These are the mod's own markers; the game's own map waypoint is "
-                       "not read yet.", cfg.waypoint_key);
+    if (ImGui::Button("Clear manual pins")) game::Waypoints::Clear();
+    ImGui::TextWrapped("The waypoint key (VK 0x%02X) drops a manual pin at the truck.", cfg.waypoint_key);
 
     ImGui::Separator();
     if (ImGui::BeginTable("waypoints", 3,
                           ImGuiTableFlags_Borders | ImGuiTableFlags_RowBg |
                           ImGuiTableFlags_ScrollY | ImGuiTableFlags_SizingStretchProp,
                           ImVec2(0.f, 160.f))) {
-        ImGui::TableSetupColumn("#");
+        ImGui::TableSetupColumn("Marker");
         ImGui::TableSetupColumn("X / Z");
         ImGui::TableSetupColumn("Dist");
         ImGui::TableSetupScrollFreeze(0, 1);
         ImGui::TableHeadersRow();
 
-        int index = 0;
-        for (const game::Waypoint& point : game::Waypoints::All()) {
-            const float dx = point.world[0] - info.player_world[0];
-            const float dz = point.world[2] - info.player_world[2];
-
+        const auto row = [&](const char* kind, int number, const game::Waypoint& point) {
             ImGui::TableNextRow();
-            ImGui::TableNextColumn(); ImGui::Text("%d", index++);
+            ImGui::TableNextColumn(); ImGui::Text("%s %d", kind, number);
             ImGui::TableNextColumn(); ImGui::Text("%.0f / %.0f", point.world[0], point.world[2]);
-            ImGui::TableNextColumn(); ImGui::Text("%.0f", std::sqrt(dx * dx + dz * dz));
-        }
+            ImGui::TableNextColumn();
+            if (info.player_valid) {
+                ImGui::Text("%.0f", std::hypot(point.world[0] - info.player_world[0],
+                                               point.world[2] - info.player_world[2]));
+            } else ImGui::TextUnformatted("-");
+        };
+        int number = 1;
+        for (const auto& point : *route) row("Route", number++, point);
+        number = 1;
+        for (const auto& point : game::Waypoints::All()) row("Pin", number++, point);
         ImGui::EndTable();
     }
 }
