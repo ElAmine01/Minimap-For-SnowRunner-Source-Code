@@ -5,10 +5,18 @@
 /// We reload on demand (F6 by default) so users can iterate without
 /// restarting the game.
 
+#include "MapIconSettings.h"
 #include <cstdint>
 #include <string>
 
 namespace snowmap {
+
+struct MapPlacement {
+    int size, max_size;
+    int x, y;                 // Top-left of the square in the viewport.
+    int inset_x, inset_y;     // Effective offsets from the selected corner.
+    int max_x, max_y;
+};
 
 /// User-facing configuration for the minimap and input bindings.
 struct Config
@@ -31,12 +39,13 @@ struct Config
     float opacity        = 0.85f;
     bool  rotate_with_player = true;
     bool  show_player_arrow  = true;
+    bool  minimap_visible     = true;
 
     // Input — virtual-key codes (VK_F5 etc.). Documented in options.json.
     int  toggle_key      = 0x74;   // F5
     int  reload_key      = 0x75;   // F6
     int  debug_key       = 0x76;   // F7
-    int  waypoint_key    = 0x77;   // F8
+    int  waypoint_key    = 0x77;   // F8 refreshes the game route. Shift with this key places a pin.
     int  zoom_in_key     = 0xBB;   // VK_OEM_PLUS
     int  zoom_out_key    = 0xBD;   // VK_OEM_MINUS
 
@@ -64,9 +73,16 @@ struct Config
     int   blip_icon_player     = 0;
     int   blip_icon_waypoint   = 4;
 
-    bool  blip_show_waypoints  = true; // Manual pins placed at the truck.
+    bool  blip_show_waypoints  = true; // Manual pins placed with Shift and the route key.
     bool  show_game_route      = true;
-    int   game_route_slot      = -1;   // -1 for automatic, otherwise a zero-based fallback slot.
+    int   game_route_slot      = -1; // Auto, or the zero-based save slot.
+    std::array<bool, kMapIcons.size()> map_icons = [] {
+        std::array<bool, kMapIcons.size()> enabled{};
+        enabled.fill(true);
+        return enabled;
+    }();
+
+    MapPlacement Placement(int width, int height) const;
 
     // Capture filter: reject D3D11 texture candidates larger than this (pixels).
     // Default 5000 admits 4036 satellite textures but blocks absurdly large
@@ -88,5 +104,10 @@ struct Config
 
 /// Global singleton; one config per process is enough.
 Config& GetConfig();
+
+// Called by render-thread controls when the user changes a preference.
+void SaveUserOptions();
+void RetryUnsavedOptions();
+bool HasUnsavedOptions();
 
 } // namespace snowmap

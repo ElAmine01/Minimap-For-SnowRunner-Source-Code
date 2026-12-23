@@ -2,7 +2,9 @@
 #define NOMINMAX
 #endif
 #include "MinimapRenderer.h"
+#include "MapBackground.h"
 #include "BlipAtlas.h"
+#include "GameMapIcons.h"
 #include "DebugOverlay.h"
 #include "TextureLoader.h"
 #include "MapDownloader.h"
@@ -13,12 +15,14 @@
 #include "../game/OffsetScanner.h"
 #include "../game/PlayerState.h"
 #include "../game/Waypoints.h"
+#include "../game/MapLocations.h"
 #include "../hooks/D3D11Hook.h"
 
 #include <windows.h>
 #include <Xinput.h>
 #include <shlobj.h>
 #include <d3d11.h>
+#include <wrl/client.h>
 #include <imgui.h>
 
 #include <algorithm>
@@ -36,22 +40,33 @@ namespace snowmap::render {
 namespace {
 
 LoadedTexture             g_satelliteTexture;
-bool                      g_cacheChecked   = false;
-ID3D11ShaderResourceView* g_capturedSRV    = nullptr;
+ID3D11ShaderResourceView* g_capturedSRV = nullptr;
 
-static std::future<LoadedTexture> g_loadFuture;
+using Microsoft::WRL::ComPtr;
+enum class CachePhase { CheckDisk, Download, Decode, Ready, Failed };
+CachePhase g_cachePhase = CachePhase::CheckDisk;
+std::filesystem::path g_imagePath;
+std::shared_ptr<MapDownloader> g_download;
+std::future<LoadedTexture> g_loadFuture;
+bool g_discardLoad = false;
+ComPtr<ID3D11ShaderResourceView> g_ignoredCapture;
 
-static void FlushLoadFuture() {
-    if (!g_loadFuture.valid()) return;
-    g_loadFuture.wait();
-    LoadedTexture stale = g_loadFuture.get();
-    stale.Release();
+void ResetCloudCache() {
+    g_download.reset();
+    g_discardLoad = g_loadFuture.valid();
+    g_satelliteTexture.Release();
+    G().minimapTextureLoaded.store(false, std::memory_order_release);
+    g_cachePhase = CachePhase::CheckDisk;
+}
+
+void DiscardCapture() {
+    if (g_capturedSRV) { g_capturedSRV->Release(); g_capturedSRV = nullptr; }
+    g_ignoredCapture.Attach(hooks::AcquireMinimapSRV());
 }
 
 static LoadedTexture      g_blipsTexture;
 static bool               g_blipsLoadAttempted = false;
 
-static std::atomic<bool>  g_levelIdReady{false};
 static std::mutex         g_detectionMutex;
 static std::string        g_pendingLevelId;
 
@@ -60,76 +75,97 @@ constexpr float kOffset90 = 1.57079632679f;
 
 using game::scan::SafeRead;
 
-void ProcessCloudCache() {
-    if (g_cacheChecked) return;
-    if (!g_levelIdReady.load(std::memory_order_acquire)) return;
+// The capture hook can create a second SRV for the texture uploaded by WIC.
+void IgnoreUploadCapture(const LoadedTexture& texture) {
+    ComPtr<ID3D11ShaderResourceView> captured;
+    captured.Attach(hooks::AcquireMinimapSRV());
+    if (!captured || !texture.Valid()) return;
+    ComPtr<ID3D11Resource> capturedResource, uploadedResource;
+    captured->GetResource(capturedResource.GetAddressOf());
+    texture.srv->GetResource(uploadedResource.GetAddressOf());
+    if (capturedResource.Get() == uploadedResource.Get()) g_ignoredCapture = captured;
+}
 
-    if (g_loadFuture.valid()) {
-        if (g_loadFuture.wait_for(std::chrono::seconds(0)) == std::future_status::ready) {
-            LoadedTexture result = g_loadFuture.get();
-            if (result.Valid()) {
-                g_satelliteTexture.Release();
-                g_satelliteTexture = result;
-                g_cacheChecked = true;
-                G().minimapTextureLoaded.store(true, std::memory_order_release);
-            }
-        }
-        return;
+void CollectDecodedMap() {
+    if (!g_loadFuture.valid() ||
+        g_loadFuture.wait_for(std::chrono::seconds(0)) != std::future_status::ready) return;
+    LoadedTexture result;
+    try {
+        result = g_loadFuture.get();
+    } catch (const std::exception& e) {
+        SM_ERROR("Map texture load failed: %s", e.what());
     }
-
-    std::string levelId;
-    {
-        std::lock_guard<std::mutex> lk(g_detectionMutex);
-        levelId = g_pendingLevelId;
-    }
-    if (levelId.empty()) return;
-
-    char exePath[MAX_PATH];
-    GetModuleFileNameA(nullptr, exePath, MAX_PATH);
-    char* last = strrchr(exePath, '\\');
-    if (last) *last = '\0';
-
-    std::string cacheDir = std::string(exePath) + "\\SnowMap\\cache";
-    CreateDirectoryA(cacheDir.c_str(), NULL);
-    std::string imagePath = cacheDir + "\\" + levelId + ".png";
-
-    auto startAsyncLoad = [&]() {
-        ID3D11Device* dev = G().device;
-        g_loadFuture = std::async(std::launch::async,
-                                  [dev, imagePath] { return LoadImageFromDisk(dev, imagePath, true); });
-    };
-
-    if (std::filesystem::exists(imagePath)) {
-        startAsyncLoad();
+    if (g_discardLoad && !result.Valid()) {
+        // A failed WIC upload may already have reached the capture hook.
+        g_ignoredCapture.Attach(hooks::AcquireMinimapSRV());
     } else {
-        if (!MapDownloader::IsDownloading() && !MapDownloader::IsFailed() && !MapDownloader::IsFinished()) {
-            MapDownloader::StartDownload(levelId, imagePath);
+        IgnoreUploadCapture(result);
+    }
+    if (g_discardLoad) {
+        result.Release();
+    } else if (result.Valid()) {
+        g_satelliteTexture = result;
+        g_cachePhase = CachePhase::Ready;
+        G().minimapTextureLoaded.store(true, std::memory_order_release);
+    } else {
+        // Replace an unreadable old cache entry once. A failed replacement is final for this visit.
+        g_cachePhase = g_download ? CachePhase::Failed : CachePhase::Download;
+    }
+}
+
+void ProcessCloudCache() {
+    CollectDecodedMap();
+    if (g_cachePhase == CachePhase::Ready || g_cachePhase == CachePhase::Failed) return;
+
+    if (g_cachePhase == CachePhase::CheckDisk) {
+        wchar_t exe[MAX_PATH];
+        const DWORD length = GetModuleFileNameW(nullptr, exe, MAX_PATH);
+        if (!length || length >= MAX_PATH) { g_cachePhase = CachePhase::Failed; return; }
+        std::string levelId;
+        {
+            std::lock_guard<std::mutex> lk(g_detectionMutex);
+            levelId = g_pendingLevelId;
         }
-        if (MapDownloader::IsFinished()) {
-            startAsyncLoad();
+        if (levelId.empty() || levelId.find_first_not_of("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_-") != std::string::npos) {
+            g_cachePhase = CachePhase::Failed;
+            return;
         }
+        const auto cache = std::filesystem::path(exe).parent_path() / L"SnowMap" / L"cache";
+        std::error_code error;
+        std::filesystem::create_directories(cache, error);
+        if (error) { g_cachePhase = CachePhase::Failed; return; }
+        g_imagePath = cache / (levelId + ".png");
+        g_cachePhase = MapDownloader::IsCompletePng(g_imagePath) ? CachePhase::Decode : CachePhase::Download;
+    }
+    if (g_cachePhase == CachePhase::Download) {
+        if (!g_download) g_download = MapDownloader::Start(g_imagePath.stem().string(), g_imagePath);
+        const auto status = g_download->GetStatus();
+        if (status == MapDownloader::Status::Downloading) return;
+        if (status == MapDownloader::Status::Failed) { g_cachePhase = CachePhase::Failed; return; }
+        g_cachePhase = CachePhase::Decode;
+    }
+    if (g_loadFuture.valid() || !G().device) return;
+    g_discardLoad = false;
+    ComPtr<ID3D11Device> device = G().device;
+    try {
+        g_loadFuture = std::async(std::launch::async, [device, path = g_imagePath.u8string()] {
+            return LoadImageFromDisk(device.Get(), path, true);
+        });
+    } catch (const std::exception& e) {
+        SM_ERROR("Could not start map texture load: %s", e.what());
+        g_cachePhase = CachePhase::Failed;
     }
 }
 
 void RefreshCapture() {
-    ID3D11ShaderResourceView* fresh = hooks::AcquireMinimapSRV();
-    if (!fresh) return;
-
-    // Ignore our own cached satellite texture; only adopt new game SRVs.
-    bool isOurSatellite = (g_satelliteTexture.Valid() && fresh == g_satelliteTexture.srv);
-    bool isSameAsCaptured = (g_capturedSRV && fresh == g_capturedSRV);
-
-    if (!isOurSatellite && !isSameAsCaptured) {
-        if (g_capturedSRV) g_capturedSRV->Release();
-        g_capturedSRV = fresh;
-        g_cacheChecked = false;
-        MapDownloader::Reset();
-    } else {
-        if (!isSameAsCaptured) {
-            if (g_capturedSRV) g_capturedSRV->Release();
-            g_capturedSRV = fresh;
-        }
-    }
+    // Until the loader returns, its GPU upload and the game's own capture are indistinguishable.
+    if (g_loadFuture.valid()) return;
+    ComPtr<ID3D11ShaderResourceView> fresh;
+    fresh.Attach(hooks::AcquireMinimapSRV());
+    if (!fresh || fresh.Get() == g_ignoredCapture.Get() || fresh.Get() == g_capturedSRV) return;
+    if (g_capturedSRV) g_capturedSRV->Release();
+    g_capturedSRV = fresh.Detach();
+    g_ignoredCapture.Reset();
 }
 
 void TryLoadBlips() {
@@ -254,25 +290,12 @@ static void UpdateTracking(bool drivingLevel) {
     }
 }
 
-ImVec2 AnchorToScreenPos(int pad_x, int pad_y, int size) {
-    ImGuiIO& io = ImGui::GetIO();
-    const float W = io.DisplaySize.x;
-    const float H = io.DisplaySize.y;
-    switch (GetConfig().anchor) {
-        case Config::TopLeft:     return ImVec2(float(pad_x), float(pad_y));
-        case Config::TopRight:    return ImVec2(W - size - pad_x, float(pad_y));
-        case Config::BottomLeft:  return ImVec2(float(pad_x), H - size - pad_y);
-        case Config::BottomRight: return ImVec2(W - size - pad_x, H - size - pad_y);
-    }
-    return ImVec2(float(pad_x), float(pad_y));
-}
-
 void ReloadConfigFromDisk() {
     char path[MAX_PATH];
     if (Config::ResolveDefaultPath(path, MAX_PATH)) GetConfig().LoadFromFile(path);
 }
 
-static void PollInput() {
+static void PollInput(bool drivingLevel) {
     using clock = std::chrono::steady_clock;
     using ms    = std::chrono::milliseconds;
     Config& cfg = GetConfig();
@@ -315,9 +338,10 @@ static void PollInput() {
         return false;
     };
 
+    bool changed = false;
     if (debouncedPress(cfg.toggle_key, cfg.pad_toggle_btn, s_toggleDown, s_lastToggle)) {
-        const bool vis = G().overlayVisible.load(std::memory_order_relaxed);
-        G().overlayVisible.store(!vis, std::memory_order_release);
+        cfg.minimap_visible = !cfg.minimap_visible;
+        changed = true;
     }
 
     if (debouncedPress(cfg.reload_key, cfg.pad_reload_btn, s_reloadDown, s_lastReload))
@@ -327,60 +351,34 @@ static void PollInput() {
         DebugOverlay::Toggle();
 
     if (debouncedPress(cfg.waypoint_key, cfg.pad_waypoint_btn, s_waypointDown, s_lastWaypoint)) {
-        const auto snap = game::PlayerState::Current();
-        if (snap.valid) {
-            game::Waypoints::Add(snap.eye_world[0], snap.eye_world[1], snap.eye_world[2]);
-            SM_INFO("Waypoint dropped at %.1f / %.1f.", snap.eye_world[0], snap.eye_world[2]);
+        const bool pinButton = padConnected && cfg.pad_waypoint_btn &&
+                               (state.Gamepad.wButtons & cfg.pad_waypoint_btn) != 0;
+        if (pinButton || (GetAsyncKeyState(VK_SHIFT) & 0x8000)) {
+            const auto truck = game::PlayerState::Current();
+            if (truck.valid) {
+                game::Waypoints::Add(truck.eye_world[0], truck.eye_world[1], truck.eye_world[2]);
+                SM_INFO("Manual pin placed at %.1f / %.1f.", truck.eye_world[0], truck.eye_world[2]);
+            }
+        } else if (drivingLevel) {
+            game::Waypoints::RefreshNative(cfg.game_route_slot, true);
+            SM_INFO("Manual game route refresh requested.");
         }
     }
 
+    const float previousZoom = cfg.zoom;
     if (debouncedHold(cfg.zoom_in_key, cfg.pad_zoom_in_btn, s_lastZoomIn))
         cfg.zoom = std::min(cfg.zoom + Config::kZoomStep, Config::kZoomMax);
 
     if (debouncedHold(cfg.zoom_out_key, cfg.pad_zoom_out_btn, s_lastZoomOut))
         cfg.zoom = std::max(cfg.zoom - Config::kZoomStep, Config::kZoomMin);
+
+    G().overlayVisible.store(cfg.minimap_visible, std::memory_order_release);
+    if (changed || cfg.zoom != previousZoom) SaveUserOptions();
 }
 
 // ---------------------------------------------------------------------------
 //  Blips
 // ---------------------------------------------------------------------------
-
-/// Everything needed to place a world position on the minimap. Derived from the
-/// same quantities the map quad is drawn with, so blips and terrain cannot
-/// drift apart.
-struct Projection
-{
-    ImVec2 center{};
-    ImVec2 half_extent{};   ///< half the minimap in screen pixels
-    float  world_w  = 0.f;  ///< world units covered by half the texture width
-    float  world_h  = 0.f;
-    float  half_u   = 0.5f;
-    float  half_v   = 0.5f;
-    float  cos_rot  = 1.f;
-    float  sin_rot  = 0.f;
-    bool   rotate   = false;
-    bool   world_ok = false;
-
-    /// Screen position for a world XZ, relative to the player at the centre.
-    ImVec2 Project(float dx, float dz) const
-    {
-        const float uv_x = dx / world_w;
-        const float uv_y = -dz / world_h;
-
-        float qx = uv_x / half_u;
-        float qy = uv_y / half_v;
-
-        if (rotate) {
-            // The map quad maps screen unit q to uv R(rot)*q, so going the other
-            // way needs the inverse rotation.
-            const float rx = qx * cos_rot + qy * sin_rot;
-            const float ry = -qx * sin_rot + qy * cos_rot;
-            qx = rx;
-            qy = ry;
-        }
-        return ImVec2(center.x + qx * half_extent.x, center.y + qy * half_extent.y);
-    }
-};
 
 /// Icon rotation for an entity.
 ///
@@ -434,65 +432,113 @@ void DrawBlipIcon(ImDrawList* dl, ImVec2 at, float size, float angle, BlipKind k
     dl->AddCircle(at, half * 0.6f, IM_COL32(20, 20, 20, 220), 0, 1.5f);
 }
 
-int DrawWaypointBlips(ImDrawList* dl, const Projection& proj, const game::PlayerSnapshot& snap,
-                      const ImVec2& wMin, const ImVec2& wMax)
-{
-    const Config& cfg = GetConfig();
-    if (!cfg.show_blips || !proj.world_ok) return 0;
+bool MarkerInView(const ImVec2& at, const ImVec2& min, const ImVec2& max, float margin) {
+    return at.x >= min.x - margin && at.x <= max.x + margin &&
+           at.y >= min.y - margin && at.y <= max.y + margin;
+}
 
-    const float size = static_cast<float>(std::clamp(cfg.blip_size_px, 4, 96));
-    const auto project = [&](const game::Waypoint& point) {
-        return proj.Project(point.world[0] - snap.eye_world[0], point.world[2] - snap.eye_world[2]);
-    };
-    const auto visible = [&](const game::Waypoint& point, ImVec2 at) {
-        const float dx = point.world[0] - snap.eye_world[0], dz = point.world[2] - snap.eye_world[2];
-        return (cfg.blip_max_distance <= 0.f ||
-                dx * dx + dz * dz <= cfg.blip_max_distance * cfg.blip_max_distance) &&
-               at.x >= wMin.x - size && at.x <= wMax.x + size &&
-               at.y >= wMin.y - size && at.y <= wMax.y + size;
-    };
+bool WithinMarkerRange(float dx, float dz) {
+    const float limit = GetConfig().blip_max_distance;
+    return limit <= 0.f || dx * dx + dz * dz <= limit * limit;
+}
 
+void DrawGameIcon(ImDrawList* dl, ImVec2 at, float size, const GameIconRegion& icon) {
+    const float width = size * std::min(1.f, icon.aspect);
+    const float height = size / std::max(1.f, icon.aspect);
+    dl->AddImage(reinterpret_cast<ImTextureID>(icon.texture),
+                 ImVec2(at.x - width * .5f, at.y - height * .5f),
+                 ImVec2(at.x + width * .5f, at.y + height * .5f),
+                 ImVec2(icon.u0, icon.v0), ImVec2(icon.u1, icon.v1));
+}
+
+void DrawRouteNumber(ImDrawList* dl, ImVec2 at, float radius, ImU32 color, const char* text) {
+    dl->AddCircleFilled(at, radius + 1.f, IM_COL32(15, 20, 23, 235));
+    dl->AddCircleFilled(at, radius, color);
+    ImFont* font = ImGui::GetFont();
+    const float fontSize = radius * 1.6f;
+    const auto extent = font->CalcTextSizeA(fontSize, 1000.f, 0.f, text);
+    dl->AddText(font, fontSize, ImVec2(at.x - extent.x * .5f, at.y - extent.y * .5f),
+                IM_COL32_WHITE, text);
+}
+
+int DrawMapMarkers(ImDrawList* dl, const Projection& proj, const game::PlayerSnapshot& snap,
+                   const ImVec2& wMin, const ImVec2& wMax, DebugInfo& debug) {
+    const auto& cfg = GetConfig();
+    if (!proj.world_ok || !cfg.show_blips) return 0;
+    const float size = static_cast<float>(std::clamp(cfg.blip_size_px, 8, 96));
+    const auto locations = MapLocations::ForLevel(debug.level_id);
+    debug.location_count = locations->size();
     int drawn = 0;
+    for (const auto& loc : *locations) {
+        const auto i = static_cast<std::size_t>(loc.kind);
+        if (i >= kMapIcons.size() || !cfg.map_icons[i]) continue;
+        const float dx = loc.x - snap.eye_world[0], dz = loc.z - snap.eye_world[2];
+        if (!WithinMarkerRange(dx, dz)) continue;
+        const auto at = proj.Project(dx, dz);
+        if (!MarkerInView(at, wMin, wMax, size * .5f)) continue;
+        GameIconRegion icon{};
+        if (!GameMapIcons::Lookup(G().device, loc.iconId, icon) &&
+            !GameMapIcons::Lookup(G().device, kMapIcons[i].preview_id, icon)) continue;
+        DrawGameIcon(dl, at, size, icon);
+        ++drawn;
+    }
+
     if (cfg.show_game_route) {
         const auto route = game::Waypoints::Native();
-        constexpr ImU32 routeColor = IM_COL32(57, 204, 237, 255);
+        // Keep the order of the points placed on the game's own map.
         ImVec2 previous = proj.center;
-        // Draw the entire polyline first so its segments stay below the target markers.
-        for (const auto& target : *route) {
-            const ImVec2 at = project(target);
-            dl->AddLine(previous, at, routeColor, 2.f);
+        for (std::size_t i = 0; i < route->size(); ++i) {
+            const auto& wp = (*route)[i];
+            const float dx = wp.world[0] - snap.eye_world[0], dz = wp.world[2] - snap.eye_world[2];
+            const auto at = proj.Project(dx, dz);
+            dl->AddLine(previous, at, IM_COL32(57, 204, 237, 215), 2.f);
             previous = at;
         }
         for (std::size_t i = 0; i < route->size(); ++i) {
-            const auto& target = (*route)[i];
-            const ImVec2 at = project(target);
-            if (!visible(target, at)) continue;
-            const auto label = std::to_string(i + 1);
-            const auto extent = ImGui::CalcTextSize(label.c_str());
-            const float radius = std::max(size * .35f, .5f * std::max(extent.x, extent.y) + 2.f);
-            dl->AddCircleFilled(at, radius, IM_COL32(16, 110, 142, 255));
-            dl->AddText(ImVec2(at.x - .5f * extent.x, at.y - .5f * extent.y),
-                        IM_COL32_WHITE, label.c_str());
-            if (i == 0) {
-                const auto meters = std::lround(std::hypot(target.world[0] - snap.eye_world[0],
-                                                           target.world[2] - snap.eye_world[2]));
-                const auto distance = std::to_string(meters) + " m";
-                const auto textSize = ImGui::CalcTextSize(distance.c_str());
-                const ImVec2 pos(at.x - textSize.x * .5f, at.y - radius - textSize.y);
-                dl->AddText(ImVec2(pos.x + 1.f, pos.y + 1.f), IM_COL32(0, 0, 0, 230), distance.c_str());
-                dl->AddText(pos, routeColor, distance.c_str());
+            const auto& wp = (*route)[i];
+            const float dx = wp.world[0] - snap.eye_world[0], dz = wp.world[2] - snap.eye_world[2];
+            const auto at = proj.Project(dx, dz);
+            if (!WithinMarkerRange(dx, dz) || !MarkerInView(at, wMin, wMax, size * .35f)) continue;
+            const bool finalTarget = i + 1 == route->size();
+            const char* symbol = finalTarget ? "minimap_gps_point" : (i == 0 ? "gps_mid_next" : "gps_mid");
+            GameIconRegion icon{};
+            if (GameMapIcons::Lookup(G().device, symbol, icon) ||
+                (!finalTarget && GameMapIcons::Lookup(G().device, "markerGpsImg", icon))) {
+                DrawGameIcon(dl, at, size, icon);
+                if (i == 0) {
+                    const auto meters = std::lround(std::hypot(dx, dz));
+                    const auto distance = std::to_string(meters) + " m";
+                    const auto extent = ImGui::CalcTextSize(distance.c_str());
+                    const ImVec2 pos(at.x - extent.x * .5f, at.y - size * .5f - extent.y);
+                    dl->AddText(ImVec2(pos.x + 1.f, pos.y + 1.f), IM_COL32(0, 0, 0, 230), distance.c_str());
+                    dl->AddText(pos, IM_COL32(57, 204, 237, 255), distance.c_str());
+                }
+            } else {
+                const auto label = std::to_string(i + 1);
+                DrawRouteNumber(dl, at, size * .35f, IM_COL32(16, 110, 142, 255), label.c_str());
             }
             ++drawn;
         }
     }
 
     if (cfg.blip_show_waypoints) {
-        for (const auto& pin : game::Waypoints::All()) {
-            const ImVec2 at = project(pin);
-            if (!visible(pin, at)) continue;
+        for (const auto& wp : game::Waypoints::All()) {
+            const float dx = wp.world[0] - snap.eye_world[0], dz = wp.world[2] - snap.eye_world[2];
+            const auto at = proj.Project(dx, dz);
+            if (!WithinMarkerRange(dx, dz) || !MarkerInView(at, wMin, wMax, size * .5f)) continue;
             DrawBlipIcon(dl, at, size, 0.f, BlipKind::Waypoint);
             ++drawn;
         }
+    }
+    // Log source changes once, so the active save and installed map can be checked in game.
+    static std::string lastLevel;
+    static std::size_t lastLocations = 0, lastRoute = 0;
+    if (lastLevel != debug.level_id || lastLocations != debug.location_count || lastRoute != debug.route_points) {
+        SM_INFO("Map markers %s: %zu fixed locations, %zu route points.",
+                debug.level_id.c_str(), debug.location_count, debug.route_points);
+        lastLevel = debug.level_id;
+        lastLocations = debug.location_count;
+        lastRoute = debug.route_points;
     }
     return drawn;
 }
@@ -537,9 +583,12 @@ DebugInfo BuildDebugInfo() {
     info.satellite_w     = g_satelliteTexture.width;
     info.satellite_h     = g_satelliteTexture.height;
     info.captured_srv    = g_capturedSRV != nullptr;
-    info.download_active = MapDownloader::IsDownloading();
-    info.download_failed = MapDownloader::IsFailed();
-    info.download_done   = MapDownloader::IsFinished();
+    if (g_download) {
+        const auto status = g_download->GetStatus();
+        info.download_active = status == MapDownloader::Status::Downloading;
+        info.download_done   = status == MapDownloader::Status::Finished;
+    }
+    info.download_failed = g_cachePhase == CachePhase::Failed;
     info.blips_srv       = g_blipsTexture.srv;
     info.blips_w         = g_blipsTexture.width;
     info.blips_h         = g_blipsTexture.height;
@@ -550,6 +599,8 @@ DebugInfo BuildDebugInfo() {
     info.player_world[1] = snap.eye_world[1];
     info.player_world[2] = snap.eye_world[2];
     info.player_heading  = snap.heading_rad;
+    info.heading_valid   = snap.heading_valid;
+    info.route_points = game::Waypoints::Native()->size();
     return info;
 }
 
@@ -560,7 +611,7 @@ void MinimapRenderer::Draw() {
     UpdateTracking(drivingLevel);
     if (drivingLevel && GetConfig().show_game_route)
         game::Waypoints::RefreshNative(GetConfig().game_route_slot);
-    PollInput();
+    PollInput(drivingLevel);
 
     TryLoadBlips();
 
@@ -579,36 +630,28 @@ void MinimapRenderer::Draw() {
     }
 
     DebugInfo debug = BuildDebugInfo();
-    debug.driving_level = drivingLevel;
 
     const Config& cfg = GetConfig();
     auto snap = game::PlayerState::Current();
     ID3D11ShaderResourceView* srv = g_satelliteTexture.Valid() ? g_satelliteTexture.srv : g_capturedSRV;
 
-    if (!overlayVisible || !levelReady || !srv) {
+    if (!overlayVisible || !drivingLevel || !levelReady || !srv || !snap.valid) {
         DebugOverlay::Draw(debug);
         return;
     }
 
     // Force a square minimap to avoid any UI stretch.
-    const int size_w = std::max(64, cfg.size_px);
-    const int size_h = size_w;
+    const ImVec2 screen = ImGui::GetIO().DisplaySize;
+    const auto placement = cfg.Placement(static_cast<int>(screen.x), static_cast<int>(screen.y));
 
-    ImGui::SetNextWindowPos(AnchorToScreenPos(cfg.position_x, cfg.position_y, size_w), ImGuiCond_Always);
-    ImGui::SetNextWindowSize(ImVec2(float(size_w), float(size_h)), ImGuiCond_Always);
+    ImGui::SetNextWindowPos(ImVec2(float(placement.x), float(placement.y)), ImGuiCond_Always);
+    ImGui::SetNextWindowSize(ImVec2(float(placement.size), float(placement.size)), ImGuiCond_Always);
     ImGui::SetNextWindowBgAlpha(cfg.opacity);
 
     const ImGuiWindowFlags flags = ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_NoMove |
                                    ImGuiWindowFlags_NoResize | ImGuiWindowFlags_NoSavedSettings |
                                    ImGuiWindowFlags_NoFocusOnAppearing | ImGuiWindowFlags_NoNav |
                                    ImGuiWindowFlags_NoInputs;
-
-    if (!snap.valid) {
-        ImGui::Begin("##SnowMapFallback", nullptr, flags);
-        ImGui::End();
-        DebugOverlay::Draw(debug);
-        return;
-    }
 
     ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(0.f, 0.f));
     if (ImGui::Begin("##SnowMapMinimap", nullptr, flags)) {
@@ -654,44 +697,15 @@ void MinimapRenderer::Draw() {
         proj.cos_rot = cosf(rot);
         proj.sin_rot = sinf(rot);
 
-        // Rotate first in square space, then apply aspect correction on UV axes.
-        const ImVec2 q0(-1.0f, -1.0f);
-        const ImVec2 q1( 1.0f, -1.0f);
-        const ImVec2 q2( 1.0f,  1.0f);
-        const ImVec2 q3(-1.0f,  1.0f);
-
-        auto toUv = [&](const ImVec2& p) -> ImVec2 {
-            return ImVec2(uvCenter.x + p.x * half_u, uvCenter.y + p.y * half_v);
-        };
-
-        // Opacity has to reach the image itself; the window background alpha
-        // only dims what shows through where the map is not drawn.
-        const int    alpha = static_cast<int>(std::clamp(cfg.opacity, 0.f, 1.f) * 255.f + 0.5f);
-        const ImU32  tint  = IM_COL32(255, 255, 255, alpha);
-
-        if (proj.rotate) {
-            const ImVec2 p0 = wMin, p1 = ImVec2(wMax.x, wMin.y), p2 = wMax, p3 = ImVec2(wMin.x, wMax.y);
-
-            const float ca = proj.cos_rot;
-            const float sa = proj.sin_rot;
-            auto rotUnit = [&](const ImVec2& p) -> ImVec2 {
-                return ImVec2(p.x * ca - p.y * sa, p.x * sa + p.y * ca);
-            };
-
-            dl->AddImageQuad(reinterpret_cast<ImTextureID>(srv), p0, p1, p2, p3,
-                             toUv(rotUnit(q0)), toUv(rotUnit(q1)), toUv(rotUnit(q2)), toUv(rotUnit(q3)),
-                             tint);
-        } else {
-            // Non-rotating map mode.
-            dl->AddImage(reinterpret_cast<ImTextureID>(srv), wMin, wMax,
-                         toUv(q0), toUv(q2), tint);
-        }
+        const int alpha = static_cast<int>(std::clamp(cfg.opacity, 0.f, 1.f) * 255.f + 0.5f);
+        DrawMapBackground(dl, reinterpret_cast<ImTextureID>(srv), proj, uvCenter, wMin, wMax,
+                          IM_COL32(255, 255, 255, alpha));
 
         debug.uv_center[0] = uvCenter.x;
         debug.uv_center[1] = uvCenter.y;
-        debug.drawn_blips  = DrawWaypointBlips(dl, proj, snap, wMin, wMax);
+        debug.drawn_blips  = DrawMapMarkers(dl, proj, snap, wMin, wMax, debug);
 
-        if (cfg.show_player_arrow) {
+        if (proj.world_ok && cfg.show_player_arrow) {
             if (snap.heading_valid) DrawPlayerMarker(dl, proj.center, snap.heading_rad);
             else dl->AddCircleFilled(proj.center, 4.f, IM_COL32(235, 64, 52, 255));
         }
@@ -706,24 +720,24 @@ void MinimapRenderer::Draw() {
 
 void MinimapRenderer::OnConfigReloaded() {
     ReloadConfigFromDisk();
-    FlushLoadFuture();
+    ResetCloudCache();
     g_blipsTexture.Release();
     g_blipsLoadAttempted = false;
-    g_satelliteTexture.Release();
-    g_cacheChecked = false;
-    MapDownloader::Reset();
 }
 
 void MinimapRenderer::Shutdown() {
-    FlushLoadFuture();
-    g_satelliteTexture.Release();
-    g_cacheChecked = false;
+    GameMapIcons::Reset();
+    ResetCloudCache();
+    if (g_loadFuture.valid()) {
+        g_loadFuture.wait();
+        CollectDecodedMap();
+    }
     {
         std::lock_guard<std::mutex> lk(g_detectionMutex);
         g_pendingLevelId.clear();
     }
-    g_levelIdReady.store(false, std::memory_order_release);
-    if (g_capturedSRV) g_capturedSRV->Release();
+    if (g_capturedSRV) { g_capturedSRV->Release(); g_capturedSRV = nullptr; }
+    g_ignoredCapture.Reset();
     g_blipsTexture.Release();
 }
 
@@ -734,9 +748,8 @@ void MinimapRenderer::OnLevelDetected(const std::string& levelId) {
         if (g_pendingLevelId == levelId) return;
         g_pendingLevelId = levelId;
     }
-    g_cacheChecked = false;
-    g_levelIdReady.store(true, std::memory_order_release);
-    MapDownloader::Reset();
+    ResetCloudCache();
+    DiscardCapture();
     game::PlayerState::Clear();
     game::Waypoints::OnLevelChanged(levelId);
 }

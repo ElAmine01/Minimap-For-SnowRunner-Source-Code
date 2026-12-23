@@ -149,7 +149,7 @@ image size 48242688, session global `+0x2A543C0`, TRUCK_CONTROL global `+0x2A8ED
 `SnowMap/blips.png` is a uniform grid of square cells, 640x640 with 64px cells on the
 stock sheet: `0` player arrow, `1` fuel, `2` truck, `3` trailer, `4` waypoint pin,
 `5` cargo. Cell size, column count and the per-kind cell index all live in
-`options.json`, so a replacement sheet needs no rebuild. The minimap draws the player marker, manual pins and the game route.
+`options.json`, so a replacement sheet needs no rebuild. The minimap draws the player marker, manual pins, the game route, and configurable map icons.
 
 Two traps that cost real time here, both now fixed:
 
